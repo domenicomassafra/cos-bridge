@@ -26,6 +26,10 @@ older build returns `worker_broker_unavailable`. Output is JSON lines; failures 
 | `updates` | `sessionId`, `from?`, default 0. `durationMs?`, from 1 to 45000, default 30000. `limit?`, from 1 to 100, default 100. |
 | `send` | `id, text, sessionId?, projectId?, interrupt?`; ordinary ChatGPT chats. |
 | `inputs` | `id?`; prefer an exact ordinary message's delivery receipt. |
+| `queue` (fork) | `--folder DIR` or `folder`; sends the `*.md` cards of DIR in name order as new chats, 15 to 25 active at once and only while cards are waiting (cap 20 under memory pressure warn, none under critical, none above load 12), archives each in `DIR/inviati/` after its first tool call. Card front matter may set `model` and `reasoningEffort` (default `high`; env `COS_MODEL`, `COS_REASONING_EFFORT`). Cards up to 64,000 characters. Skips `000-dp-*`, `README.md`, symlinks. Optional Healthchecks ping: `COS_BRIDGE_PING_URL`, key file `COS_BRIDGE_PING_KEY_FILE`, slug `COS_BRIDGE_PING_SLUG`. Run it from a timer; a second run exits while the first holds `queue.lock`. |
+| `stop` (fork) | `sessionId`; stops the answer a chat is writing now. |
+
+Fork additions to `delegate`: a worker may carry `taskFile` (and the request `contextFile`) instead of `task`/`context`; the worker is told to read the file, so assignments are not limited to 4,000 characters. `send` also accepts `model` and `reasoningEffort` (`low|medium|high|xhigh`).
 
 Persist one lowercase UUID `ownerId` per orchestration task and retain returned run/worker ids; worker
 names are scoped to their run. The calling agent orchestrates; workers report through CoS. Use saved
