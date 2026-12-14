@@ -29,6 +29,7 @@ beforeEach(async () => {
     if (req.url === '/v1/sessions') {
       return send({ sessions: Array.from({ length: activeSessions }, (_, i) => ({ id: 'a' + i, activeTurnId: 't', lastToolCallAt: Date.now() - 1000, updatedAt: Date.now() })) });
     }
+    if (req.method === 'POST' && req.url.includes('/cancel')) return send({ input: { state: 'cancelled' } });
     if (req.url.includes('/events?kinds=tool_call')) return send({ events: [{ kind: 'tool_call', time: Date.now() }] });
     if (req.method === 'POST' && req.url.endsWith('/stop')) { stopCalls++; activeTurn = null; return send({}); }
     if (/^\/v1\/sessions\/[a-z0-9-]+$/.test(req.url)) return send({ session: { activeTurnId: activeTurn } });
@@ -135,4 +136,11 @@ it('refuses an unknown reasoning effort on send', async () => {
   const result = await run(['send'], { request: { id: owner, text: 'hi', reasoningEffort: 'ultra' } });
   expect(result.code).toBe(1);
   expect(result.rows[0].error).toBe('invalid_effort');
+});
+
+it('counts active chats and cancels a queued input', async () => {
+  activeSessions = 7;
+  expect((await run(['active'])).rows[0]).toEqual({ active: 7 });
+  expect((await run(['cancel'], { request: { id: owner } })).rows[0]).toEqual({ input: { state: 'cancelled' } });
+  expect((await run(['cancel'], { request: { id: 'nope' } })).code).toBe(1);
 });

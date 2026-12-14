@@ -269,6 +269,18 @@ async function tellHealthchecks(fail = false) {
   } catch { return null; }
 }
 
+async function activeCount(connection, unstarted = new Map()) {
+  const now = Date.now();
+  let count = 0, cursor;
+  for (;;) {
+    const response = await call(connection, '/v1/sessions' + (cursor ? '?cursor=' + cursor : ''));
+    const sessions = response.sessions ?? [];
+    count += sessions.filter(s => s.activeTurnId && Number.isFinite(s.lastToolCallAt) && now - s.lastToolCallAt < 600_000).length;
+    for (const s of sessions) if (Number.isFinite(s.lastToolCallAt) && s.lastToolCallAt >= (unstarted.get(s.id) ?? Infinity)) unstarted.delete(s.id);
+    if (sessions.every(s => now - (s.updatedAt ?? 0) >= 900_000) || !(cursor = response.nextCursor)) return count;
+  }
+}
+
 const age = (r, now) => now - Math.max(r.createdAt ?? now, r.offeredAt || 0, r.dueAt || 0);
 const held = r => r.error || (age(r, Date.now()) >= LIMITS.pendingMs ? 'no_delivery_for_5_minutes' : null);
 const deliveredAt = r => (r.delivery === 'sent' && Number.isFinite(r.deliveredAt) && r.deliveredAt > 0 ? r.deliveredAt : null);
@@ -417,17 +429,6 @@ async function queueRun(connection, folder) {
     const reserved = [...queued.values()].filter(r => age(r, now) < LIMITS.toolMs).length + Math.max(0, (response.total ?? inputs.length) - inputs.length);
     return { recent, reserved, unstarted };
   }
-  async function activeCount(unstarted) {
-    const now = Date.now();
-    let count = 0, cursor;
-    for (;;) {
-      const response = await call(connection, '/v1/sessions' + (cursor ? '?cursor=' + cursor : ''));
-      const sessions = response.sessions ?? [];
-      count += sessions.filter(s => s.activeTurnId && Number.isFinite(s.lastToolCallAt) && now - s.lastToolCallAt < 600_000).length;
-      for (const s of sessions) if (Number.isFinite(s.lastToolCallAt) && s.lastToolCallAt >= (unstarted.get(s.id) ?? Infinity)) unstarted.delete(s.id);
-      if (sessions.every(s => now - (s.updatedAt ?? 0) >= 900_000) || !(cursor = response.nextCursor)) return count;
-    }
-  }
   async function poll() {
     let byId = {};
     if (inFlight.some(x => x.delivered == null)) {
@@ -455,7 +456,7 @@ async function queueRun(connection, folder) {
     if (Date.now() - began > LIMITS.runMaxS * 1000) startsLeft = 0;
     if (startsLeft !== 0 && await nextCard()) {
       const { recent, reserved, unstarted } = await pendingCount();
-      const active = await activeCount(unstarted);
+      const active = await activeCount(connection, unstarted);
       if (startsLeft === null) {
         const { load, pressure, uptime } = machineState();
         // memory pressure "warn" lowers the cap from 25 to 20; "critical" or high load stops new starts once the minimum is met.
@@ -499,7 +500,7 @@ let operationId;
 let workerOwnerId;
 try {
   const { values, positionals } = parseArgs({ allowPositionals: true, options: { 'data-dir': { type: 'string' }, 'request-file': { type: 'string' }, folder: { type: 'string' } } });
-  if (positionals.length !== 1 || !['delegate', 'message', 'reports', 'ack', 'send', 'inputs', 'health', 'status', 'sessions', 'session', 'agents', 'updates', 'queue', 'stop'].includes(positionals[0])) fail('unknown_command');
+  if (positionals.length !== 1 || !['delegate', 'message', 'reports', 'ack', 'send', 'inputs', 'health', 'status', 'sessions', 'session', 'agents', 'updates', 'queue', 'stop', 'active', 'cancel'].includes(positionals[0])) fail('unknown_command');
   const command = positionals[0];
   const input = values['request-file'] ? await readJson(values['request-file']) : {};
   let body;
@@ -527,6 +528,13 @@ try {
       break;
     case 'queue':
       object(input, ['folder']);
+      break;
+    case 'active':
+      object(input, []);
+      break;
+    case 'cancel':
+      object(input, ['id']);
+      address(input.id, uuid);
       break;
     case 'stop':
       object(input, ['sessionId']);
@@ -565,6 +573,10 @@ try {
     const folder = values.folder ?? input.folder ?? process.env.COS_BRIDGE_QUEUE_DIR;
     if (!folder) fail('folder_required');
     process.exitCode = await runQueue(connection, path.resolve(folder), values['data-dir'] ?? userData());
+  } else if (command === 'active') {
+    emit({ active: await activeCount(connection) });
+  } else if (command === 'cancel') {
+    emit(await call(connection, '/v1/inputs/' + input.id + '/cancel', {}, 1));
   } else if (command === 'stop') {
     emit(await stopSession(connection, input.sessionId));
   } else if (command === 'updates') {
