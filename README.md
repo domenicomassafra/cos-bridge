@@ -1,5 +1,7 @@
 # CoS bridge
 
+> Fork of abdulsalamgs/cos-bridge (MIT) adding `queue`, `stop`, `taskFile`/`contextFile` and per-message `model`/`reasoningEffort`. Temporary: retire it when upstream Chat On Steroids covers these. `queue` runs `sysctl` on macOS to read memory pressure.
+
 Use this CLI to start Chat On Steroids workers, send them messages and collect their reports.
 Any local agent or script that can run shell commands can control the workers through
 CoS's Local control API, regardless of the caller's model provider.
