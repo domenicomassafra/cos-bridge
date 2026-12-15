@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import http from 'node:http';
+import os from 'node:os';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { afterEach, beforeEach, expect, it } from 'vitest';
@@ -25,7 +26,7 @@ beforeEach(async () => {
       posted.push(body);
       return send({ input: { ...body, state: 'tool', delivery: 'sent', deliveredAt: Date.now() - 1000, deliveredSessionId: 'sess-' + posted.length } }, 202);
     }
-    if (req.url === '/v1/inputs?limit=500') return send({ inputs: posted.map((b, i) => ({ ...b, state: 'tool', delivery: 'sent', deliveredAt: Date.now() - 1000, deliveredSessionId: 'sess-' + (i + 1) })), total: posted.length });
+    if (req.url === '/v1/inputs?limit=500') return send({ inputs: posted.map((b, i) => ({ ...b, state: 'complete', delivery: 'sent', deliveredAt: Date.now() - 1000, deliveredSessionId: 'sess-' + (i + 1) })), total: posted.length });
     if (req.url === '/v1/sessions') {
       return send({ sessions: Array.from({ length: activeSessions }, (_, i) => ({ id: 'a' + i, activeTurnId: 't', lastToolCallAt: Date.now() - 1000, updatedAt: Date.now() })) });
     }
@@ -100,6 +101,39 @@ it('stops new chats under critical memory pressure once the minimum is met', asy
   const result = await run(['queue', '--folder', folder], { env: { COS_BRIDGE_PRESSURE: '4' } });
   expect(posted).toHaveLength(0);
   expect(result.rows.some(r => r.skip === 'memory_pressure_critical')).toBe(true);
+});
+
+it('stops new chats when load exceeds 12 once the minimum is met', async () => {
+  await fs.writeFile(path.join(folder, 'a.md'), 'task');
+  activeSessions = 15;
+  const result = await run(['queue', '--folder', folder], { env: { COS_BRIDGE_LOAD: '12.1' } });
+  expect(posted).toHaveLength(0);
+  expect(result.rows.some(r => r.skip === 'load_12.1')).toBe(true);
+});
+
+it.skipIf(process.platform !== 'darwin' || os.uptime() < 600)('re-samples memory pressure before each batch and lowers the cap when pressure becomes warn', async () => {
+  for (let i = 0; i < 30; i++) await fs.writeFile(path.join(folder, `${String(i).padStart(2, '0')}.md`), 'task');
+  const bin = path.join(directory, 'bin');
+  const sysctl = path.join(bin, 'sysctl');
+  const counter = path.join(directory, 'pressure-samples');
+  await fs.mkdir(bin);
+  await fs.writeFile(sysctl, `#!/bin/sh
+count=0
+if [ -f "$COS_BRIDGE_PRESSURE_COUNTER" ]; then read count < "$COS_BRIDGE_PRESSURE_COUNTER"; fi
+count=$((count + 1))
+printf '%s\\n' "$count" > "$COS_BRIDGE_PRESSURE_COUNTER"
+if [ "$count" -eq 1 ]; then printf '1\\n'; else printf '2\\n'; fi
+`);
+  await fs.chmod(sysctl, 0o755);
+  const result = await run(['queue', '--folder', folder], { env: {
+    PATH: `${bin}${path.delimiter}${process.env.PATH ?? ''}`,
+    COS_BRIDGE_PRESSURE: '',
+    COS_BRIDGE_PRESSURE_COUNTER: counter
+  } });
+  expect(result.code, result.stderr).toBe(0);
+  expect(posted).toHaveLength(20);
+  expect((await fs.readdir(folder)).filter(f => f.endsWith('.md'))).toHaveLength(10);
+  expect(Number(await fs.readFile(counter, 'utf8'))).toBeGreaterThan(1);
 });
 
 it('skips parked cards, README and symbolic links', async () => {

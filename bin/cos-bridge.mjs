@@ -315,7 +315,8 @@ function machineState() {
   if (!process.env.COS_BRIDGE_PRESSURE && process.platform === 'darwin') {
     try { pressure = Number(execFileSync('sysctl', ['-n', 'kern.memorystatus_vm_pressure_level'], { encoding: 'utf8' }).trim()) || 1; } catch { pressure = 1; }
   }
-  return { load: os.loadavg()[0], pressure, uptime: os.uptime() };
+  const load = process.env.COS_BRIDGE_LOAD === undefined ? os.loadavg()[0] : Number(process.env.COS_BRIDGE_LOAD); // deterministic test override
+  return { load, pressure, uptime: os.uptime() };
 }
 
 async function runQueue(connection, folder, dataDir) {
@@ -352,7 +353,7 @@ async function queueRun(connection, folder) {
   await fs.mkdir(sentDir, { recursive: true });
   const attempted = new Set();
   const results = [], inFlight = [];
-  let startsLeft = null, cap = LIMITS.cap, osErrors = 0;
+  let startsLeft = null, osErrors = 0;
   const began = Date.now();
   const emitRow = (name, extra) => { const row = { ts: new Date().toISOString(), ...(name != null ? { file: name } : {}), ...extra }; emit(row); results.push(row); return null; };
   const item = (file, name, id, sid, delivered = null, remaining = LIMITS.toolMs) => ({ file, name, id, sid, delivered, osErrors: 0, deadline: Date.now() + remaining });
@@ -457,14 +458,12 @@ async function queueRun(connection, folder) {
     if (startsLeft !== 0 && await nextCard()) {
       const { recent, reserved, unstarted } = await pendingCount();
       const active = await activeCount(connection, unstarted);
-      if (startsLeft === null) {
-        const { load, pressure, uptime } = machineState();
-        // memory pressure "warn" lowers the cap from 25 to 20; "critical" or high load stops new starts once the minimum is met.
-        if (pressure >= 2) cap = LIMITS.warnCap;
-        const reason = load > LIMITS.maxLoad ? 'load_' + load.toFixed(1) : pressure >= 4 ? 'memory_pressure_critical' : null;
-        if (active >= LIMITS.min && reason) { emitRow(null, { skip: reason }); break; }
-        startsLeft = uptime < LIMITS.graceS ? 1 : Infinity;
-      }
+      const { load, pressure, uptime } = machineState();
+      if (startsLeft === null) startsLeft = uptime < LIMITS.graceS ? 1 : Infinity;
+      // Re-read before each batch: warn caps at 20; critical pressure or load >12 pauses above the 15-chat floor.
+      const cap = pressure >= 2 ? LIMITS.warnCap : LIMITS.cap;
+      const reason = load > LIMITS.maxLoad ? 'load_' + load.toFixed(1) : pressure >= 4 ? 'memory_pressure_critical' : null;
+      if (active >= LIMITS.min && reason) { emitRow(null, { skip: reason }); break; }
       let slots = Math.min(LIMITS.batch, startsLeft, Math.max(LIMITS.batch, LIMITS.min - active) - inFlight.length, LIMITS.maxPending - recent, cap - active - reserved - unstarted.size);
       while (slots > 0) {
         const card = await nextCard();
