@@ -8,7 +8,7 @@ import { makeTempDir, removeTempDir } from './helpers.mjs';
 
 const script = path.resolve('bin/cos-bridge.mjs');
 const owner = '11111111-1111-4111-8111-111111111111';
-let directory, folder, server, posted, activeSessions, stopCalls, activeTurn;
+let directory, folder, server, posted, activeSessions, stopCalls, activeTurn, deferFirstToolPoll, toolPolls;
 
 beforeEach(async () => {
   directory = await makeTempDir('cos-bridge-queue-');
@@ -16,6 +16,7 @@ beforeEach(async () => {
   await fs.mkdir(path.join(directory, 'control-api'));
   await fs.mkdir(folder);
   posted = []; activeSessions = 0; stopCalls = 0; activeTurn = 'turn-1';
+  deferFirstToolPoll = false; toolPolls = new Set();
   server = http.createServer(async (req, res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
@@ -31,7 +32,10 @@ beforeEach(async () => {
       return send({ sessions: Array.from({ length: activeSessions }, (_, i) => ({ id: 'a' + i, activeTurnId: 't', lastToolCallAt: Date.now() - 1000, updatedAt: Date.now() })) });
     }
     if (req.method === 'POST' && req.url.includes('/cancel')) return send({ input: { state: 'cancelled' } });
-    if (req.url.includes('/events?kinds=tool_call')) return send({ events: [{ kind: 'tool_call', time: Date.now() }] });
+    if (req.url.includes('/events?kinds=tool_call')) {
+      if (deferFirstToolPoll && !toolPolls.has(req.url)) { toolPolls.add(req.url); return send({ events: [] }); }
+      return send({ events: [{ kind: 'tool_call', time: Date.now() }] });
+    }
     if (req.method === 'POST' && req.url.endsWith('/stop')) { stopCalls++; activeTurn = null; return send({}); }
     if (/^\/v1\/sessions\/[a-z0-9-]+$/.test(req.url)) return send({ session: { activeTurnId: activeTurn } });
     if (req.url === '/v1/workers/' + owner + '/spawn') { posted.push(body); return send({ runId: owner, workers: [] }, 202); }
@@ -111,7 +115,8 @@ it('stops new chats when load exceeds 12 once the minimum is met', async () => {
   expect(result.rows.some(r => r.skip === 'load_12.1')).toBe(true);
 });
 
-it.skipIf(process.platform !== 'darwin' || os.uptime() < 600)('re-samples memory pressure before each batch and lowers the cap when pressure becomes warn', async () => {
+it.skipIf(process.platform !== 'darwin' || os.uptime() < 600).each([[2, 0, false, 20], [4, 15, true, 4]])('re-samples pressure %i and records in-flight deliveries before stopping', async (pressure, active, delay, expected) => {
+  activeSessions = active; deferFirstToolPoll = delay;
   for (let i = 0; i < 30; i++) await fs.writeFile(path.join(folder, `${String(i).padStart(2, '0')}.md`), 'task');
   const bin = path.join(directory, 'bin');
   const sysctl = path.join(bin, 'sysctl');
@@ -122,17 +127,20 @@ count=0
 if [ -f "$COS_BRIDGE_PRESSURE_COUNTER" ]; then read count < "$COS_BRIDGE_PRESSURE_COUNTER"; fi
 count=$((count + 1))
 printf '%s\\n' "$count" > "$COS_BRIDGE_PRESSURE_COUNTER"
-if [ "$count" -eq 1 ]; then printf '1\\n'; else printf '2\\n'; fi
+if [ "$count" -eq 1 ]; then printf '1\\n'; else printf '%s\\n' "$COS_BRIDGE_NEXT_PRESSURE"; fi
 `);
   await fs.chmod(sysctl, 0o755);
   const result = await run(['queue', '--folder', folder], { env: {
     PATH: `${bin}${path.delimiter}${process.env.PATH ?? ''}`,
     COS_BRIDGE_PRESSURE: '',
-    COS_BRIDGE_PRESSURE_COUNTER: counter
+    COS_BRIDGE_PRESSURE_COUNTER: counter,
+    COS_BRIDGE_NEXT_PRESSURE: String(pressure),
+    COS_BRIDGE_LOAD: '0'
   } });
   expect(result.code, result.stderr).toBe(0);
-  expect(posted).toHaveLength(20);
-  expect((await fs.readdir(folder)).filter(f => f.endsWith('.md'))).toHaveLength(10);
+  expect(posted).toHaveLength(expected);
+  expect((await fs.readdir(folder)).filter(f => f.endsWith('.md'))).toHaveLength(30 - expected);
+  expect((await fs.readdir(path.join(folder, 'inviati'))).filter(f => f.endsWith('.md'))).toHaveLength(expected);
   expect(Number(await fs.readFile(counter, 'utf8'))).toBeGreaterThan(1);
 });
 

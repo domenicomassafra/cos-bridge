@@ -463,7 +463,7 @@ async function queueRun(connection, folder) {
       // Re-read before each batch: warn caps at 20; critical pressure or load >12 pauses above the 15-chat floor.
       const cap = pressure >= 2 ? LIMITS.warnCap : LIMITS.cap;
       const reason = load > LIMITS.maxLoad ? 'load_' + load.toFixed(1) : pressure >= 4 ? 'memory_pressure_critical' : null;
-      if (active >= LIMITS.min && reason) { emitRow(null, { skip: reason }); break; }
+      if (active >= LIMITS.min && reason) { emitRow(null, { skip: reason }); startsLeft = 0; }
       let slots = Math.min(LIMITS.batch, startsLeft, Math.max(LIMITS.batch, LIMITS.min - active) - inFlight.length, LIMITS.maxPending - recent, cap - active - reserved - unstarted.size);
       while (slots > 0) {
         const card = await nextCard();
