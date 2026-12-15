@@ -8,14 +8,14 @@ import { makeTempDir, removeTempDir } from './helpers.mjs';
 
 const script = path.resolve('bin/cos-bridge.mjs');
 const owner = '11111111-1111-4111-8111-111111111111';
-let directory, folder, server, posted, activeSessions, stopCalls, activeTurn, deferFirstToolPoll, toolPolls;
+let directory, folder, server, posted, postedAt, activeSessions, stopCalls, activeTurn, deferFirstToolPoll, toolPolls;
 
 beforeEach(async () => {
   directory = await makeTempDir('cos-bridge-queue-');
   folder = path.join(directory, 'coda');
   await fs.mkdir(path.join(directory, 'control-api'));
   await fs.mkdir(folder);
-  posted = []; activeSessions = 0; stopCalls = 0; activeTurn = 'turn-1';
+  posted = []; postedAt = []; activeSessions = 0; stopCalls = 0; activeTurn = 'turn-1';
   deferFirstToolPoll = false; toolPolls = new Set();
   server = http.createServer(async (req, res) => {
     const chunks = [];
@@ -25,6 +25,7 @@ beforeEach(async () => {
     if (req.url === '/v1/health') return send({ protocol: 1, routes: ['/v1/workers/{ownerId}'] });
     if (req.method === 'POST' && req.url === '/v1/inputs') {
       posted.push(body);
+      postedAt.push(performance.now());
       return send({ input: { ...body, state: 'tool', delivery: 'sent', deliveredAt: Date.now() - 1000, deliveredSessionId: 'sess-' + posted.length } }, 202);
     }
     if (req.url === '/v1/inputs?limit=500') return send({ inputs: posted.map((b, i) => ({ ...b, state: 'complete', delivery: 'sent', deliveredAt: Date.now() - 1000, deliveredSessionId: 'sess-' + (i + 1) })), total: posted.length });
@@ -56,7 +57,7 @@ function run(args, { request, env = {} } = {}) {
   return new Promise(async resolve => {
     const full = [script, ...args, '--data-dir', directory];
     if (request) { const file = path.join(directory, 'request.json'); await fs.writeFile(file, JSON.stringify(request)); full.push('--request-file', file); }
-    execFile(process.execPath, full, { timeout: 20_000, env: { ...process.env, COS_BRIDGE_POLL_MS: '50', COS_BRIDGE_PING_URL: '', COS_BRIDGE_LOAD: '0', COS_BRIDGE_PRESSURE: '1', ...env } }, (error, stdout, stderr) => {
+    execFile(process.execPath, full, { timeout: 20_000, env: { ...process.env, COS_BRIDGE_POLL_MS: '50', COS_BRIDGE_PING_URL: '', COS_BRIDGE_IDLE_PERCENT: '50', COS_BRIDGE_PRESSURE: '1', ...env } }, (error, stdout, stderr) => {
       const rows = stdout.trim() ? stdout.trim().split('\n').map(line => JSON.parse(line)) : [];
       resolve({ code: error ? Number(error.code) || 1 : 0, rows, stderr });
     });
@@ -101,22 +102,22 @@ it('refuses to open chats at the cap of 25, and at 20 when memory pressure is wa
 
 it('stops new chats under critical memory pressure even below the minimum', async () => {
   await fs.writeFile(path.join(folder, 'a.md'), 'task');
-  const result = await run(['queue', '--folder', folder], { env: { COS_BRIDGE_PRESSURE: '4', COS_BRIDGE_LOAD: '24.3' } });
+  const result = await run(['queue', '--folder', folder], { env: { COS_BRIDGE_PRESSURE: '4', COS_BRIDGE_IDLE_PERCENT: '10' } });
   expect(posted).toHaveLength(0);
   expect(result.rows.some(r => r.skip === 'memory_pressure_critical')).toBe(true);
 });
 
-it('reaches the 15-chat floor under high load without admitting an oversized batch', async () => {
+it('reaches the 15-chat floor when CPU is busy', async () => {
   await fs.writeFile(path.join(folder, 'a.md'), 'task');
   await fs.writeFile(path.join(folder, 'b.md'), 'task');
   activeSessions = 14;
-  const result = await run(['queue', '--folder', folder], { env: { COS_BRIDGE_LOAD: '24.3', COS_BRIDGE_PRESSURE: '2' } });
+  const result = await run(['queue', '--folder', folder], { env: { COS_BRIDGE_IDLE_PERCENT: '10', COS_BRIDGE_PRESSURE: '2' } });
   expect(result.code, result.stderr).toBe(0);
   expect(posted).toHaveLength(1);
-  expect(result.rows.some(r => r.skip === 'load_24.3')).toBe(true);
+  expect(result.rows.some(r => r.skip === 'cpu_idle_10.0')).toBe(true);
 });
 
-it.skipIf(process.platform !== 'darwin' || os.uptime() < 600).each([[2, 0, false, 20], [4, 15, true, 4]])('re-samples pressure %i and records in-flight deliveries before stopping', async (pressure, active, delay, expected) => {
+it.skipIf(process.platform !== 'darwin' || os.uptime() < 600).each([[2, 0, false, 20], [4, 15, true, 1]])('re-samples pressure %i and records in-flight deliveries before stopping', async (pressure, active, delay, expected) => {
   activeSessions = active; deferFirstToolPoll = delay;
   for (let i = 0; i < 30; i++) await fs.writeFile(path.join(folder, `${String(i).padStart(2, '0')}.md`), 'task');
   const bin = path.join(directory, 'bin');
@@ -135,11 +136,11 @@ if [ "$count" -eq 1 ]; then printf '1\\n'; else printf '%s\\n' "$COS_BRIDGE_NEXT
     PATH: `${bin}${path.delimiter}${process.env.PATH ?? ''}`,
     COS_BRIDGE_PRESSURE: '',
     COS_BRIDGE_PRESSURE_COUNTER: counter,
-    COS_BRIDGE_NEXT_PRESSURE: String(pressure),
-    COS_BRIDGE_LOAD: '0'
+    COS_BRIDGE_NEXT_PRESSURE: String(pressure)
   } });
   expect(result.code, result.stderr).toBe(0);
   expect(posted).toHaveLength(expected);
+  expect(postedAt.slice(1).every((time, index) => time - postedAt[index] >= 100)).toBe(true);
   expect((await fs.readdir(folder)).filter(f => f.endsWith('.md'))).toHaveLength(30 - expected);
   expect((await fs.readdir(path.join(folder, 'inviati'))).filter(f => f.endsWith('.md'))).toHaveLength(expected);
   expect(Number(await fs.readFile(counter, 'utf8'))).toBeGreaterThan(1);

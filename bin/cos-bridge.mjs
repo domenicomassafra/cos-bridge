@@ -214,7 +214,7 @@ function updates(connection, route, from, durationMs, limit) {
 // ---- Fork additions (domenicomassafra/cos-bridge): card queue, stop, long task files ----
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const POLL_MS = Number(process.env.COS_BRIDGE_POLL_MS) || 5000;
-const LIMITS = { cap: 25, warnCap: 20, min: 15, batch: 6, pendingMs: 300_000, toolMs: 900_000, maxPending: 4, runMaxS: 1200, stallRows: 3, maxLoad: 12, graceS: 600 };
+const LIMITS = { cap: 25, warnCap: 20, min: 15, pendingMs: 300_000, toolMs: 900_000, maxPending: 4, runMaxS: 1200, stallRows: 3, minIdlePercent: 15, graceS: 600 };
 
 async function expandTaskFiles(input) {
   const pointer = async (file, what) => {
@@ -310,13 +310,28 @@ function cardOptions(content) {
   return { ...(model && model !== 'app' ? { model } : {}), ...(EFFORTS.includes(effort) ? { reasoningEffort: effort } : {}) };
 }
 
-function machineState() {
+function cpuTimes() {
+  let idle = 0, total = 0;
+  for (const { times } of os.cpus()) {
+    idle += times.idle;
+    total += times.user + times.nice + times.sys + times.idle + times.irq;
+  }
+  return { idle, total };
+}
+
+async function machineState() {
+  let idlePercent = Number(process.env.COS_BRIDGE_IDLE_PERCENT);
+  if (!Number.isFinite(idlePercent)) {
+    const before = cpuTimes();
+    await sleep(1000);
+    const after = cpuTimes();
+    idlePercent = 100 * (after.idle - before.idle) / (after.total - before.total) || 0;
+  }
   let pressure = Number(process.env.COS_BRIDGE_PRESSURE) || 1; // env override: tests and hosts without sysctl
   if (!process.env.COS_BRIDGE_PRESSURE && process.platform === 'darwin') {
     try { pressure = Number(execFileSync('sysctl', ['-n', 'kern.memorystatus_vm_pressure_level'], { encoding: 'utf8' }).trim()) || 1; } catch { pressure = 1; }
   }
-  const load = process.env.COS_BRIDGE_LOAD === undefined ? os.loadavg()[0] : Number(process.env.COS_BRIDGE_LOAD); // deterministic test override
-  return { load, pressure, uptime: os.uptime() };
+  return { idlePercent, pressure, uptime: os.uptime() };
 }
 
 async function runQueue(connection, folder, dataDir) {
@@ -455,27 +470,27 @@ async function queueRun(connection, folder) {
 
   for (;;) {
     if (Date.now() - began > LIMITS.runMaxS * 1000) startsLeft = 0;
-    if (startsLeft !== 0 && await nextCard()) {
+    const card = startsLeft !== 0 ? await nextCard() : null;
+    if (card) {
       const { recent, reserved, unstarted } = await pendingCount();
       const active = await activeCount(connection, unstarted);
-      const { load, pressure, uptime } = machineState();
+      const { idlePercent, pressure, uptime } = await machineState();
       if (startsLeft === null) startsLeft = uptime < LIMITS.graceS ? 1 : Infinity;
-      const reason = pressure >= 4 ? 'memory_pressure_critical' : load > LIMITS.maxLoad ? 'load_' + load.toFixed(1) : null;
+      const reason = pressure >= 4 ? 'memory_pressure_critical' : idlePercent < LIMITS.minIdlePercent ? 'cpu_idle_' + idlePercent.toFixed(1) : null;
       const cap = pressure >= 4 ? 0 : reason ? LIMITS.min : pressure >= 2 ? LIMITS.warnCap : LIMITS.cap;
       const free = cap - active - reserved - unstarted.size;
       if (free <= 0 && reason) { emitRow(null, { skip: reason }); startsLeft = 0; }
-      let slots = Math.min(LIMITS.batch, startsLeft, Math.max(LIMITS.batch, LIMITS.min - active) - inFlight.length, LIMITS.maxPending - recent, free);
-      while (slots > 0) {
-        const card = await nextCard();
-        if (!card) break;
+      const canStart = startsLeft > 0 && recent < LIMITS.maxPending && inFlight.length < LIMITS.maxPending && free > 0;
+      if (canStart) {
         try {
           attempted.add(card.ino);
           const started = await admit(card.full);
-          if (started) { inFlight.push(started); slots--; startsLeft--; }
+          if (started) { inFlight.push(started); startsLeft--; }
         } catch (error) {
-          if (error.status === 429) { emitRow(card.name, { retry: 'cos_api_limit_next_round' }); startsLeft = 0; break; }
-          emitRow(card.name, { error: error.message }); slots--;
+          if (error.status === 429) { emitRow(card.name, { retry: 'cos_api_limit_next_round' }); startsLeft = 0; }
+          else emitRow(card.name, { error: error.message });
         }
+        if (!inFlight.length && startsLeft !== 0) continue;
       }
     }
     if (!inFlight.length) break;
@@ -490,7 +505,7 @@ async function queueRun(connection, folder) {
       else still.push(x);
     }
     inFlight.splice(0, inFlight.length, ...still);
-    if (inFlight.length) await sleep(POLL_MS);
+    await sleep(2 * POLL_MS);
   }
   return results;
 }
