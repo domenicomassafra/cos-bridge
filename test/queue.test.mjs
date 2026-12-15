@@ -56,7 +56,7 @@ function run(args, { request, env = {} } = {}) {
   return new Promise(async resolve => {
     const full = [script, ...args, '--data-dir', directory];
     if (request) { const file = path.join(directory, 'request.json'); await fs.writeFile(file, JSON.stringify(request)); full.push('--request-file', file); }
-    execFile(process.execPath, full, { timeout: 20_000, env: { ...process.env, COS_BRIDGE_POLL_MS: '50', COS_BRIDGE_PING_URL: '', ...env } }, (error, stdout, stderr) => {
+    execFile(process.execPath, full, { timeout: 20_000, env: { ...process.env, COS_BRIDGE_POLL_MS: '50', COS_BRIDGE_PING_URL: '', COS_BRIDGE_LOAD: '0', COS_BRIDGE_PRESSURE: '1', ...env } }, (error, stdout, stderr) => {
       const rows = stdout.trim() ? stdout.trim().split('\n').map(line => JSON.parse(line)) : [];
       resolve({ code: error ? Number(error.code) || 1 : 0, rows, stderr });
     });
@@ -99,20 +99,21 @@ it('refuses to open chats at the cap of 25, and at 20 when memory pressure is wa
   expect(posted).toHaveLength(1);
 });
 
-it('stops new chats under critical memory pressure once the minimum is met', async () => {
+it('stops new chats under critical memory pressure even below the minimum', async () => {
   await fs.writeFile(path.join(folder, 'a.md'), 'task');
-  activeSessions = 16;
-  const result = await run(['queue', '--folder', folder], { env: { COS_BRIDGE_PRESSURE: '4' } });
+  const result = await run(['queue', '--folder', folder], { env: { COS_BRIDGE_PRESSURE: '4', COS_BRIDGE_LOAD: '24.3' } });
   expect(posted).toHaveLength(0);
   expect(result.rows.some(r => r.skip === 'memory_pressure_critical')).toBe(true);
 });
 
-it('stops new chats when load exceeds 12 once the minimum is met', async () => {
+it('reaches the 15-chat floor under high load without admitting an oversized batch', async () => {
   await fs.writeFile(path.join(folder, 'a.md'), 'task');
-  activeSessions = 15;
-  const result = await run(['queue', '--folder', folder], { env: { COS_BRIDGE_LOAD: '12.1' } });
-  expect(posted).toHaveLength(0);
-  expect(result.rows.some(r => r.skip === 'load_12.1')).toBe(true);
+  await fs.writeFile(path.join(folder, 'b.md'), 'task');
+  activeSessions = 14;
+  const result = await run(['queue', '--folder', folder], { env: { COS_BRIDGE_LOAD: '24.3', COS_BRIDGE_PRESSURE: '2' } });
+  expect(result.code, result.stderr).toBe(0);
+  expect(posted).toHaveLength(1);
+  expect(result.rows.some(r => r.skip === 'load_24.3')).toBe(true);
 });
 
 it.skipIf(process.platform !== 'darwin' || os.uptime() < 600).each([[2, 0, false, 20], [4, 15, true, 4]])('re-samples pressure %i and records in-flight deliveries before stopping', async (pressure, active, delay, expected) => {
