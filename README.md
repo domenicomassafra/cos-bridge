@@ -10,7 +10,7 @@ The CLI has no runtime dependencies and requires Node 22 or later.
 Install it from this repository:
 
 ```sh
-npm install -g github:abdulsalamgs/cos-bridge
+npm install -g github:domenicomassafra/cos-bridge
 cos-bridge health
 cos-bridge delegate --request-file job.json
 ```
