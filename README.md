@@ -7,10 +7,15 @@ Any local agent or script that can run shell commands can control the workers th
 CoS's Local control API, regardless of the caller's model provider.
 The CLI has no runtime dependencies and requires Node 22 or later.
 
-Install it from this repository:
+On the managed fleet, chezmoi installs the CLI from this fork's [main tarball](https://github.com/domenicomassafra/cos-bridge/archive/refs/heads/main.tar.gz). Do not replace it with the upstream npm package or relax npm's download policy.
+
+For a separate local installation, clone and pack this fork:
 
 ```sh
-npm install -g github:domenicomassafra/cos-bridge
+git clone https://github.com/domenicomassafra/cos-bridge.git
+cd cos-bridge
+npm pack
+npm install -g ./cos-bridge-0.1.0.tgz
 cos-bridge health
 cos-bridge delegate --request-file job.json
 ```

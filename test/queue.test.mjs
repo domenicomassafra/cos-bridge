@@ -1,6 +1,5 @@
 import { execFile } from 'node:child_process';
 import http from 'node:http';
-import os from 'node:os';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { afterEach, beforeEach, expect, it } from 'vitest';
@@ -53,9 +52,10 @@ afterEach(async () => {
   await removeTempDir(directory);
 });
 
-function run(args, { request, env = {} } = {}) {
+function run(args, { request, env = {}, uptime = 3600 } = {}) {
   return new Promise(async resolve => {
-    const full = [script, ...args, '--data-dir', directory];
+    const clock = 'data:text/javascript,' + encodeURIComponent('import os from "node:os"; os.uptime = () => ' + uptime);
+    const full = ['--import', clock, script, ...args, '--data-dir', directory];
     if (request) { const file = path.join(directory, 'request.json'); await fs.writeFile(file, JSON.stringify(request)); full.push('--request-file', file); }
     execFile(process.execPath, full, { timeout: 20_000, env: { ...process.env, COS_BRIDGE_POLL_MS: '50', COS_BRIDGE_PING_URL: '', COS_BRIDGE_IDLE_PERCENT: '50', COS_BRIDGE_PRESSURE: '1', ...env } }, (error, stdout, stderr) => {
       const rows = stdout.trim() ? stdout.trim().split('\n').map(line => JSON.parse(line)) : [];
@@ -107,6 +107,14 @@ it('stops new chats under critical memory pressure even below the minimum', asyn
   expect(result.rows.some(r => r.skip === 'memory_pressure_critical')).toBe(true);
 });
 
+it('starts only one chat in the boot grace period', async () => {
+  await fs.writeFile(path.join(folder, 'a.md'), 'task');
+  await fs.writeFile(path.join(folder, 'b.md'), 'task');
+  const result = await run(['queue', '--folder', folder], { uptime: 60 });
+  expect(result.code, result.stderr).toBe(0);
+  expect(posted).toHaveLength(1);
+});
+
 it('reaches the 15-chat floor when CPU is busy', async () => {
   await fs.writeFile(path.join(folder, 'a.md'), 'task');
   await fs.writeFile(path.join(folder, 'b.md'), 'task');
@@ -117,7 +125,7 @@ it('reaches the 15-chat floor when CPU is busy', async () => {
   expect(result.rows.some(r => r.skip === 'cpu_idle_10.0')).toBe(true);
 });
 
-it.skipIf(process.platform !== 'darwin' || os.uptime() < 600).each([[2, 0, false, 20], [4, 15, true, 1]])('re-samples pressure %i and records in-flight deliveries before stopping', async (pressure, active, delay, expected) => {
+it.skipIf(process.platform !== 'darwin').each([[2, 0, false, 20], [4, 15, true, 1]])('re-samples pressure %i and records in-flight deliveries before stopping', async (pressure, active, delay, expected) => {
   activeSessions = active; deferFirstToolPoll = delay;
   for (let i = 0; i < 30; i++) await fs.writeFile(path.join(folder, `${String(i).padStart(2, '0')}.md`), 'task');
   const bin = path.join(directory, 'bin');
