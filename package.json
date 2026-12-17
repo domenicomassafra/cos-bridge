@@ -15,5 +15,5 @@
     "type": "git",
     "url": "https://github.com/domenicomassafra/cos-bridge.git"
   },
-  "devDependencies": { "vitest": "5.0.2" }
+  "devDependencies": { "vitest": "5.0.3" }
 }
